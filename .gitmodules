@@ -1,0 +1,6 @@
+[submodule "linux/kernel"]
+	path = linux/kernel
+	url = https://github.com/opnsense-vce5x0/linux.git
+[submodule "linux/openwrt"]
+	path = linux/openwrt
+	url = https://github.com/opnsense-vce5x0/openwrt.git
