@@ -619,6 +619,90 @@ ATF_TC_BODY(peek, tc)
 }
 
 /*
+ * Read an integer net.local.<leaf> sysctl.
+ */
+static int
+netlocal(const char *leaf)
+{
+	char name[64];
+	size_t len;
+	int v;
+
+	snprintf(name, sizeof(name), "net.local.%s", leaf);
+	len = sizeof(v);
+	ATF_REQUIRE_MSG(sysctlbyname(name, &v, &len, NULL, 0) == 0,
+	    "sysctl %s failed: %s", name, strerror(errno));
+	return (v);
+}
+
+/*
+ * Make the garbage collector run, and wait until a pass that started after
+ * this call has completed.  net.local.taskcount counts the passes started.
+ */
+static void
+wait_for_gc(void)
+{
+	int fd, i, start;
+
+	start = netlocal("taskcount");
+	for (i = 0; i < 2000; i++) {
+		/* Closing a socket kicks the collector. */
+		fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+		ATF_REQUIRE(fd >= 0);
+		ATF_REQUIRE(close(fd) == 0);
+		if (netlocal("taskcount") >= start + 2)
+			return;
+		usleep(2000);
+	}
+	atf_tc_fail("unix garbage collector did not run");
+}
+
+/*
+ * A socket that is reachable only from its own receive buffer is garbage.
+ * Collecting it must not take down a socket that is queued behind a peeked
+ * message in that buffer and is still reachable from elsewhere.
+ */
+ATF_TC_WITHOUT_HEAD(peek_gc);
+ATF_TC_BODY(peek_gc, tc)
+{
+	char buf[16];
+	ssize_t n;
+	int fd[2], live[2], vic[2], recycled, vicfd;
+
+	domainsocketpair(fd);
+	domainsocketpair(vic);
+	domainsocketpair(live);
+
+	/* Queue data on the victim, so that its loss is observable. */
+	ATF_REQUIRE(write(vic[1], "alive", 5) == 5);
+
+	/* Send fd[1] to itself, then the victim; peek; close the sender. */
+	sendfd(fd[0], fd[1]);
+	sendfd(fd[0], vic[0]);
+	ATF_REQUIRE(recv(fd[1], buf, sizeof(buf), MSG_PEEK) != -1);
+	close(fd[0]);
+
+	/* Keep the victim reachable through another socket. */
+	sendfd(live[1], vic[0]);
+	close(vic[0]);
+
+	/* Now fd[1] is reachable only from its own receive buffer. */
+	recycled = netlocal("recycled");
+	close(fd[1]);
+	wait_for_gc();
+	ATF_REQUIRE_MSG(netlocal("recycled") > recycled,
+	    "garbage collector reclaimed nothing");
+
+	recvfd(live[0], &vicfd, 0);
+	n = recv(vicfd, buf, sizeof(buf), MSG_DONTWAIT);
+	ATF_REQUIRE_MSG(n == 5 && memcmp(buf, "alive", 5) == 0,
+	    "reachable socket was garbage collected: recv returned %zd", n);
+	close(vicfd);
+	close(vic[1]);
+	closesocketpair(live);
+}
+
+/*
  * Send two files.  Then receive them.  Make sure they are returned in the
  * right order, and both get there.
  */
@@ -940,6 +1024,125 @@ ATF_TC_BODY(copyout_rights_error, tc)
 }
 
 /*
+ * Exercise handling of errors from unp_externalize().
+ */
+ATF_TC_WITHOUT_HEAD(externalize_error_partial_read);
+ATF_TC_BODY(externalize_error_partial_read, tc)
+{
+	struct iovec iovec;
+	struct msghdr msghdr;
+	struct rlimit rl, orl;
+	struct stat sb;
+	char cmsgbuf[CMSG_SPACE(sizeof(int))];
+	char msg1[16];
+	char *fill, *rbuf;
+	size_t fillsz;
+#if TEST_PROTO == SOCK_STREAM
+	size_t got;
+#endif
+	ssize_t len;
+	int fd[2], nfds, putfd;
+
+	memset(msg1, 'A', sizeof(msg1));
+
+	domainsocketpair(fd);
+	devnull(&putfd);
+	dofstat(putfd, &sb);
+	nfds = getnfds();
+
+#if TEST_PROTO == SOCK_STREAM
+	fillsz = (size_t)getrecvspace() * 3 / 5;
+#elif TEST_PROTO == SOCK_DGRAM
+	fillsz = 128;
+#endif
+
+	fill = malloc(fillsz);
+	ATF_REQUIRE(fill != NULL);
+	memset(fill, 'B', fillsz);
+	rbuf = malloc(sizeof(msg1) + fillsz);
+	ATF_REQUIRE(rbuf != NULL);
+
+	/*
+	 * The first message carries the rights and a small payload; the second
+	 * queues more data behind it, so that the read below leaves the receive
+	 * buffer non-empty.
+	 */
+	len = sendfd_payload(fd[0], putfd, msg1, sizeof(msg1));
+	ATF_REQUIRE_MSG(len == (ssize_t)sizeof(msg1),
+	    "sendmsg: %zd bytes sent; expected %zu: %s", len, sizeof(msg1),
+	    strerror(errno));
+	len = send(fd[0], fill, fillsz, 0);
+	ATF_REQUIRE_MSG(len == (ssize_t)fillsz,
+	    "send: %zd bytes sent; expected %zu: %s", len, fillsz,
+	    strerror(errno));
+
+	/*
+	 * Use fd limits to force receive to fail.
+	 */
+	ATF_REQUIRE_MSG(getrlimit(RLIMIT_NOFILE, &orl) == 0,
+	    "getrlimit failed: %s", strerror(errno));
+	rl = orl;
+	rl.rlim_cur = 1;
+	ATF_REQUIRE_MSG(setrlimit(RLIMIT_NOFILE, &rl) == 0,
+	    "setrlimit failed: %s", strerror(errno));
+
+	bzero(&msghdr, sizeof(msghdr));
+	iovec.iov_base = rbuf;
+	iovec.iov_len = sizeof(msg1);
+	msghdr.msg_iov = &iovec;
+	msghdr.msg_iovlen = 1;
+	msghdr.msg_control = cmsgbuf;
+	msghdr.msg_controllen = sizeof(cmsgbuf);
+
+	ATF_REQUIRE_ERRNO(EMFILE, recvmsg(fd[1], &msghdr, 0) == -1);
+
+	ATF_REQUIRE_MSG(setrlimit(RLIMIT_NOFILE, &orl) == 0,
+	    "setrlimit failed: %s", strerror(errno));
+
+	/* The rights must have been disposed of rather than installed. */
+	ATF_REQUIRE_MSG(getnfds() == nfds, "descriptor leaked");
+
+	/*
+	 * The failed read must leave the socket usable with both payloads still
+	 * queued.
+	 */
+#if TEST_PROTO == SOCK_STREAM
+	for (got = 0; got < sizeof(msg1) + fillsz; got += (size_t)len) {
+		len = recv(fd[1], rbuf + got, sizeof(msg1) + fillsz - got, 0);
+		if (len <= 0)
+			break;
+	}
+	ATF_REQUIRE_MSG(got == sizeof(msg1) + fillsz,
+	    "recovered %zu of %zu bytes after the failed read: %s", got,
+	    sizeof(msg1) + fillsz, strerror(errno));
+	ATF_REQUIRE_MSG(memcmp(rbuf, msg1, sizeof(msg1)) == 0,
+	    "first payload corrupted");
+	ATF_REQUIRE_MSG(memcmp(rbuf + sizeof(msg1), fill, fillsz) == 0,
+	    "second payload corrupted");
+#elif TEST_PROTO == SOCK_DGRAM
+	/*
+	 * For datagrams, soreceive_dgram() dequeues the record before
+	 * processing control messages, so the first datagram's payload is
+	 * consumed even when externalize fails.  Only the second datagram
+	 * should remain queued.
+	 */
+	len = recv(fd[1], rbuf, fillsz, 0);
+	ATF_REQUIRE_MSG(len == (ssize_t)fillsz,
+	    "second datagram: got %zd bytes, expected %zu: %s", len, fillsz,
+	    strerror(errno));
+	ATF_REQUIRE_MSG(memcmp(rbuf, fill, fillsz) == 0,
+	    "second payload corrupted");
+#endif
+
+	dofstat(putfd, &sb);
+
+	free(rbuf);
+	free(fill);
+	close(putfd);
+	closesocketpair(fd);
+}
+
+/*
  * Verify that we can handle empty rights messages.
  */
 ATF_TC_WITHOUT_HEAD(empty_rights_message);
@@ -1189,6 +1392,36 @@ ATF_TC_CLEANUP(cross_jail_dirfd, tc)
 		err(1, "jail_remove");
 }
 
+/*
+ * Verify that FD_RESOLVE_BENEATH is preserved when an fd is passed over a UNIX
+ * domain socket.
+ */
+ATF_TC_WITHOUT_HEAD(resolve_beneath_preserved);
+ATF_TC_BODY(resolve_beneath_preserved, tc)
+{
+	int fd[2], getfd, putfd, fdflags;
+
+	domainsocketpair(fd);
+	tempfile(&putfd);
+
+	fdflags = fcntl(putfd, F_GETFD);
+	ATF_REQUIRE(fdflags != -1);
+	ATF_REQUIRE(fcntl(putfd, F_SETFD, fdflags | FD_RESOLVE_BENEATH) != -1);
+	ATF_REQUIRE((fcntl(putfd, F_GETFD) & FD_RESOLVE_BENEATH) != 0);
+
+	sendfd(fd[0], putfd);
+	recvfd(fd[1], &getfd, 0);
+
+	fdflags = fcntl(getfd, F_GETFD);
+	ATF_REQUIRE(fdflags != -1);
+	ATF_REQUIRE_MSG((fdflags & FD_RESOLVE_BENEATH) != 0,
+	    "FD_RESOLVE_BENEATH was not preserved across SCM_RIGHTS transfer");
+
+	ATF_REQUIRE(close(putfd) == 0);
+	ATF_REQUIRE(close(getfd) == 0);
+	closesocketpair(fd);
+}
+
 ATF_TC_WITHOUT_HEAD(listening_socket);
 ATF_TC_BODY(listening_socket, tc)
 {
@@ -1229,6 +1462,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, send_a_lot);
 	ATF_TP_ADD_TC(tp, send_overflow);
 	ATF_TP_ADD_TC(tp, peek);
+	ATF_TP_ADD_TC(tp, peek_gc);
 	ATF_TP_ADD_TC(tp, two_files);
 	ATF_TP_ADD_TC(tp, bundle);
 	ATF_TP_ADD_TC(tp, bundle_cancel);
@@ -1236,9 +1470,11 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, rights_creds_payload);
 	ATF_TP_ADD_TC(tp, truncated_rights);
 	ATF_TP_ADD_TC(tp, copyout_rights_error);
+	ATF_TP_ADD_TC(tp, externalize_error_partial_read);
 	ATF_TP_ADD_TC(tp, empty_rights_message);
 	ATF_TP_ADD_TC(tp, control_creates_records);
 	ATF_TP_ADD_TC(tp, cross_jail_dirfd);
+	ATF_TP_ADD_TC(tp, resolve_beneath_preserved);
 	ATF_TP_ADD_TC(tp, listening_socket);
 
 	return (atf_no_error());

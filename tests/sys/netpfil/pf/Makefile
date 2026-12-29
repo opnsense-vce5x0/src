@@ -30,6 +30,7 @@ ATF_TESTS_SH+=	altq \
 		modulate \
 		names \
 		nat \
+		nat46 \
 		nat64 \
 		pass_block \
 		pflog \
@@ -54,7 +55,8 @@ ATF_TESTS_SH+=	altq \
 		synproxy \
 		table \
 		tcp \
-		tos
+		tos \
+		unmapped_mbuf
 
 ATF_TESTS_PYTEST+=	frag4.py
 ATF_TESTS_PYTEST+=	frag6.py

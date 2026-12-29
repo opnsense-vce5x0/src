@@ -14,6 +14,7 @@ ATF_TESTS_C=	broadcast \
 		tcp_connect_port_test \
 		tcp_implied_connect \
 		tcp_md5_getsockopt \
+		tcp_oob \
 		udp_bindings \
 		udp_io
 
@@ -30,6 +31,8 @@ ATF_TESTS_SH=	arp \
 
 ATF_TESTS_PYTEST+=	carp.py
 ATF_TESTS_PYTEST+=	igmp.py
+ATF_TESTS_PYTEST+=	ip_mroute.py
+ATF_TESTS_PYTEST+=	fib_bind.py
 
 LIBADD.so_reuseport_lb_test=	pthread
 LIBADD.udp_bindings=		pthread
@@ -50,7 +53,7 @@ TEST_METADATA.multicast+= execenv="jail"		\
 TEST_METADATA.output+=	required_programs="python"
 TEST_METADATA.redirect+= required_programs="python"
 
-PROGS=	udp_dontroute tcp_user_cookie sendto-IP_MULTICAST_IF
+PROGS=	ip6_mrouted udp_dontroute tcp_user_cookie sendto-IP_MULTICAST_IF
 
 ${PACKAGE}FILES+=		redirect.py
 

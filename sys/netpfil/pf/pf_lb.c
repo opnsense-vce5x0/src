@@ -196,11 +196,9 @@ pf_match_translation_rule(int rs_num, struct pf_test_ctx *ctx, struct pf_krulese
 		if (r->rtableid >= 0)
 			rtableid = r->rtableid;
 		if (r->anchor == NULL) {
-			if (r->action == PF_NONAT ||
-			    r->action == PF_NORDR ||
-			    r->action == PF_NOBINAT) {
-				*ctx->rm = NULL;
-			} else {
+			if (r->action != PF_NONAT &&
+			    r->action != PF_NORDR &&
+			    r->action != PF_NOBINAT) {
 				/*
 				 * found matching r
 				 */
@@ -236,6 +234,11 @@ pf_match_translation_rule(int rs_num, struct pf_test_ctx *ctx, struct pf_krulese
 
 			ctx->a = save_a;
 			ctx->aruleset = save_aruleset;
+
+			/* If we found a match in the anchor we're done. */
+			if (ctx->tr != NULL) {
+				break;
+			}
 		}
 		r = TAILQ_NEXT(r, entries);
 	}
@@ -1022,6 +1025,14 @@ pf_get_transaddr(struct pf_test_ctx *ctx, struct pf_krule *r,
 		if (pf_state_key_setup(pd, pd->nsport, pd->ndport, &ctx->sk,
 		    &ctx->nk))
 			return (PFRES_MEMORY);
+		if (ctx->sk == ctx->nk) {
+			ctx->nk = pf_state_key_clone(ctx->sk);
+			if (ctx->nk == NULL) {
+				uma_zfree(V_pf_state_key_z, ctx->sk);
+				ctx->sk = NULL;
+				return (PFRES_MEMORY);
+			}
+		}
 	}
 
 	switch (nat_action) {
@@ -1254,7 +1265,8 @@ out:
 	reason = PFRES_MAX;
 notrans:
 	uma_zfree(V_pf_state_key_z, ctx->nk);
-	uma_zfree(V_pf_state_key_z, ctx->sk);
+	if (ctx->nk != ctx->sk)
+		uma_zfree(V_pf_state_key_z, ctx->sk);
 	ctx->sk = ctx->nk = NULL;
 
 	return (reason);
@@ -1301,12 +1313,12 @@ pf_get_transaddr_af(struct pf_krule *r, struct pf_pdesc *pd)
 			pd->ndport = ICMP_ECHOREPLY;
 		pd->ndport = htons(pd->ndport);
 	} else if (pd->proto == IPPROTO_ICMP && pd->naf == AF_INET6) {
-		pd->nsport = ntohs(pd->nsport);
+		pd->ndport = ntohs(pd->ndport);
 		if (pd->ndport == ICMP_ECHO)
 			pd->ndport = ICMP6_ECHO_REQUEST;
 		else if (pd->ndport == ICMP_ECHOREPLY)
 			pd->ndport = ICMP6_ECHO_REPLY;
-		pd->nsport = htons(pd->nsport);
+		pd->ndport = htons(pd->ndport);
 	}
 
 	/* get the destination address and port */

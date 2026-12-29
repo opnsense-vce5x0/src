@@ -793,6 +793,13 @@ nonh6lookup:
 	KASSERT((ifp != NULL), ("output interface must not be NULL"));
 	KASSERT((origifp != NULL), ("output address interface must not be NULL"));
 
+	/* Work around the fact that a netgraph device is dying slowly. */
+	if (ifp->if_afdata_initialized == 0) {
+		IP6STAT_INC(ip6s_noroute);
+		error = EHOSTUNREACH;
+		goto bad;
+	}
+
 #if defined(IPSEC) || defined(IPSEC_SUPPORT)
 	/*
 	 * IPSec checking which handles several cases.
@@ -3389,7 +3396,7 @@ ip6_set_fwdtag(struct mbuf *m, const struct sockaddr_in6 *dst, const struct ifne
 
 		m_tag_unlink(m, fwd_tag);
 	} else {
-		fwd_tag = m_tag_get(PACKET_TAG_IPFORWARD, sizeof(*dst),
+		fwd_tag = m_tag_get(PACKET_TAG_IPFORWARD, sizeof(*fwd_info),
 		    M_NOWAIT);
 		if (fwd_tag == NULL) {
 			return (ENOBUFS);
